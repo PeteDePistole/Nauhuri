@@ -178,7 +178,7 @@ body.recording .rail .sections,body.recording .rail .add-sec,body.recording .mus
 .scrim{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:24px;background:rgba(8,7,11,.55);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);animation:fade .16s ease}
 .dialog{width:min(460px,100%);background:var(--surface);border:1px solid var(--line);border-radius:26px;padding:24px;box-shadow:0 30px 90px rgba(0,0,0,.55);animation:rise .2s ease}
 .dialog h3{margin:0 0 8px;font-family:var(--font-display);font-weight:400;font-size:28px;line-height:1.1;text-wrap:balance}
-.dialog p{margin:0 0 20px;color:var(--ink-2);font-size:14.5px;line-height:1.5}
+.dialog p{margin:0 0 20px;color:var(--ink-2);font-size:14.5px;line-height:1.5;white-space:pre-line;-webkit-user-select:text;user-select:text}
 .dialog .acts{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
 .menu{position:fixed;z-index:56;min-width:220px;background:#25232d;border:1px solid var(--line);border-radius:16px;padding:6px;box-shadow:0 22px 60px rgba(0,0,0,.55);animation:fade .12s ease}
 .menu button{display:flex;align-items:center;gap:11px;width:100%;height:44px;padding:0 12px;border-radius:11px;font-size:14.5px;text-align:left;color:var(--ink)}
@@ -968,13 +968,24 @@ async function startRec() {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
   } catch (e) { S.busy = false; micDialog(e); return; }
   try { await resumeP; } catch (e) { }
+  if (A.state !== 'running') { try { await A.resume(); } catch (e) { } }
   Player.stop(); closeSilence(); S.sel = null; S.frozen = stats();
   const sec = cur(), id = uid();
   Object.keys(REC).forEach(k => delete REC[k]);
   Object.assign(REC, {
     stream, id, secId: sec.id, before: snap(), len: 0, parts: [], cur: new Int16Array(CHUNK()), curN: 0, idx: 0,
     bN: 0, bPk: 0, bSq: 0, gP: new GrowF(), gR: new GrowF(), level: 0, startLocal: secDur(sec),
+    t0: performance.now(), mrParts: [], mr: null,
   });
+  // Varmistus: Safari ei aina syötä mikrofonia Web Audioon (esim. äänisession vaihtuessa).
+  // MediaRecorder tallentaa rinnalla, ja sitä käytetään, jos Web Audio -kaappaus jää vajaaksi.
+  if (window.MediaRecorder) {
+    try {
+      const mr = new MediaRecorder(stream);
+      mr.ondataavailable = e => { if (e.data && e.data.size) REC.mrParts.push(e.data); };
+      mr.start(1000); REC.mr = mr;
+    } catch (e) { REC.mr = null; }
+  }
   const src = { id, len: 0, data: null, peaks: REC.gP.a, rms: REC.gR.a, nb: 0, live: true };
   SRC.set(id, src); REC.src = src;
   REC.clip = { src: id, in: 0, out: 0 }; sec.clips.push(REC.clip);
@@ -997,6 +1008,8 @@ async function startRec() {
   }
   stream.getAudioTracks().forEach(t => t.addEventListener('ended', () => { if (S.recording) stopRec(); }));
   S.recording = true; S.busy = false;
+  A.onstatechange = () => { if (S.recording && A.state !== 'running' && A.state !== 'closed') A.resume().catch(() => { }); };
+  setTimeout(() => { if (S.recording && REC.id === id && REC.len === 0) { REC.dead = true; A.resume().catch(() => { }); } }, 1500);
   try { if (navigator.wakeLock) REC.wake = await navigator.wakeLock.request('screen'); } catch (e) { }
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { }
   document.body.classList.add('recording');
@@ -1029,24 +1042,42 @@ function onData(f) {
 async function stopRec() {
   const r = REC; if (!S.recording || r.stopping) return;
   r.stopping = true;
+  if (r.mr && r.mr.state !== 'inactive') {
+    await new Promise(res => { const t = setTimeout(res, 2000); r.mr.onstop = () => { clearTimeout(t); res(); }; try { r.mr.stop(); } catch (e) { clearTimeout(t); res(); } });
+  }
+  const wall = (performance.now() - r.t0) / 1000;
   try { r.stream.getTracks().forEach(t => t.stop()); } catch (e) { }
   try { r.inNode.disconnect(); r.proc.disconnect(); r.sink.disconnect(); if (r.proc.port) r.proc.port.onmessage = null; } catch (e) { }
   try { if (r.wake) r.wake.release(); } catch (e) { }
   if (r.bN) { r.gP.push(r.bPk); r.gR.push(Math.sqrt(r.bSq / r.bN)); }
   flushChunk(true);
-  const data = new Int16Array(r.len); let o = 0;
+  let data = new Int16Array(r.len); let o = 0;
   for (const p of r.parts) { data.set(p.subarray(0, Math.min(p.length, r.len - o)), o); o += p.length; if (o >= r.len) break; }
   const s = r.src; s.data = data; s.len = r.len; s.nb = r.gP.n; s.peaks = r.gP.a.slice(0, r.gP.n); s.rms = r.gR.a.slice(0, r.gR.n); s.live = false;
+  let usedBackup = false;
+  if (r.len / SR < wall * 0.7 && r.mrParts.length) {
+    try {
+      const buf = await decode(await new Blob(r.mrParts, { type: (r.mr && r.mr.mimeType) || 'audio/mp4' }).arrayBuffer());
+      const n = buf.length, ch = buf.numberOfChannels, mono = new Float32Array(n);
+      for (let c = 0; c < ch; c++) { const d = buf.getChannelData(c); for (let i = 0; i < n; i++) mono[i] += d[i] / ch; }
+      if (n > r.len) {
+        data = f32ToI16(mono); const a = analyze(data);
+        Object.assign(s, { data, len: data.length, peaks: a.peaks, rms: a.rms, nb: a.nb }); r.len = data.length; usedBackup = true;
+        if (S.dbOk) { try { await DB.delChunks(r.id); await storePCM(r.id, data, { entryId: S.entry.id, secId: r.secId }); } catch (e) { setSave('err'); } }
+      }
+    } catch (e) { console.warn('varatallenne', e); }
+  }
   r.clip.out = r.len / SR;
   S.recording = false; document.body.classList.remove('recording');
   const sec = S.entry.sections.find(x => x.id === r.secId);
   if (r.len < SR * 0.3) {
     if (sec) sec.clips = sec.clips.filter(c => c !== r.clip);
-    toast('Äänitys oli liian lyhyt eikä sitä tallennettu');
+    if (wall > 1.5) dialog({ title: 'Mikrofonista ei tullut ääntä', body: 'Äänitys käynnistyi, mutta Safari ei antanut mikrofonin ääntä sivulle. Kokeile: sulje muut ääntä käyttävät sovellukset, lataa sivu uudelleen ja paina ● uudelleen. Jos käytät Koti-valikon kuvaketta, kokeile myös suoraan Safarissa.\n\nTekninen tieto: ääni ' + (AC ? AC.state : '-') + ' · varatallenne ' + (r.mr ? (r.mrParts.length + ' palaa') : 'ei tuettu') + ' · ' + Math.round(wall) + ' s' });
+    else toast('Äänitys oli liian lyhyt eikä sitä tallennettu');
     if (S.dbOk) { DB.del('sources', r.id).catch(() => { }); DB.delChunks(r.id).catch(() => { }); }
     S.ver++; setSave('saved'); S.view.fit = true; fitView(); renderAll(); return;
   }
-  if (S.dbOk) { try { await DB.put('sources', { id: r.id, kind: 'pcm', sr: SR, length: r.len, done: true, entryId: S.entry.id, secId: r.secId }); } catch (e) { setSave('err'); } }
+  if (S.dbOk && !usedBackup) { try { await DB.put('sources', { id: r.id, kind: 'pcm', sr: SR, length: r.len, done: true, entryId: S.entry.id, secId: r.secId }); } catch (e) { setSave('err'); } }
   S.hist.past.push(r.before); S.hist.future = [];
   S.view.fit = true;
   changed();
@@ -1340,7 +1371,7 @@ function renderTransport() {
   renderClock();
 }
 function renderClock() {
-  const t = S.recording ? REC.len / SR : S.pos, s = fmt(t, true), i = s.lastIndexOf(',');
+  const t = S.recording ? (REC.dead ? (performance.now() - REC.t0) / 1000 : REC.len / SR) : S.pos, s = fmt(t, true), i = s.lastIndexOf(',');
   $('#cT').innerHTML = esc(s.slice(0, i)) + '<small>' + esc(s.slice(i)) + '</small>';
   if (S.recording) {
     const sec = S.entry.sections.find(x => x.id === REC.secId);
@@ -1655,10 +1686,14 @@ function dialog({ title, body, actions }) {
 }
 function micDialog(err) {
   let body;
+  const framed = isFramed(), secure = window.isSecureContext !== false && location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
   const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
-  if (isFramed()) body = 'Tämä esikatselu ei saa käyttää mikrofonia. Kun avaat Kaiun omasta osoitteestaan Safarissa ja lisäät sen Koti-valikkoon, äänitys toimii. Täällä voit kokeilla muokkausta esimerkillä tai tuoda valmiin äänitteen, esimerkiksi Sanelimesta.';
-  else if (denied) body = 'Salli mikrofoni Safarissa: napauta osoiterivin aA-valikkoa › Sivuston asetukset › Mikrofoni › Salli. Yritä sitten uudelleen.';
-  else body = 'Mikrofonia ei löytynyt tai se on toisen sovelluksen käytössä. Sulje muut äänittävät sovellukset ja yritä uudelleen.';
+  if (framed && /claude\.ai|claudeusercontent|anthropic/i.test(document.referrer + location.host)) body = 'Claude-linkin kautta avattu Kaiku ei saa mikrofonia koskaan, ei myöskään Safarissa, koska Claude näyttää sivun suojatussa kehyksessä. Äänitys toimii, kun index.html-tiedosto on omassa https-osoitteessaan (esim. GitHub Pages) ja avaat sen osoitteen Safarissa.';
+  else if (framed) body = 'Kaiku on avattu toisen sivun sisällä, eikä se saa käyttää mikrofonia. Avaa Kaiun oma osoite suoraan Safarissa.';
+  else if (!secure) body = 'Selain antaa mikrofonin vain https://-alkuisille osoitteille. Jos avasit tiedoston suoraan Tiedostot-sovelluksesta tai http-osoitteesta, laita se https-palvelimelle (esim. GitHub Pages) ja avaa sieltä.';
+  else if (denied) body = 'Safari on estänyt mikrofonin tältä sivulta. Napauta osoiterivin aA-kuvaketta › Sivuston asetukset › Mikrofoni › Salli. Tarkista myös Asetukset › Apit › Safari › Mikrofoni. Yritä sitten uudelleen.';
+  else body = 'Mikrofonia ei löytynyt tai se on toisen sovelluksen käytössä. Sulje muut äänittävät sovellukset (esim. puhelu tai Saneli) ja yritä uudelleen.';
+  body += '\n\nTekninen tieto: ' + (err && err.name ? err.name : 'ei virhettä') + ' · https ' + (secure ? 'kyllä' : 'ei') + ' · kehys ' + (framed ? 'kyllä' : 'ei') + ' · ' + location.host;
   dialog({ title: 'Mikrofoni ei ole käytettävissä', body, actions: [{ label: 'Tuo äänite', v: 'imp', fn: () => $('#fVoice').click() }, { label: 'Selvä', kind: 'primary', v: true }] });
 }
 let menuEl = null;
